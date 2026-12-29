@@ -7,7 +7,7 @@
       "name": "Fleetwire",
       "email": "hi@fleetwire.io"
     },
-    "description": "# Fleetwire API\n\nRead your fleet's listings, availability and bookings, and block dates or change booking status from your own systems.\n\n## Authentication\n\nCreate a token in the dashboard under **Settings → Security → API Tokens**: https://app.fleetwire.io/settings/security/api-tokens\n\nSend it as a bearer token on every request:\n\n```\nAuthorization: Bearer YOUR_API_TOKEN\nAccept: application/json\n```\n\nA token acts as the user who created it, scoped to that user's company. Treat it like a password: keep it server-side, never put it in browser or mobile code, and delete it from the dashboard if it leaks.\n\n## Token scopes\n\nWhen you create a token you choose its access:\n\n| Access | Scopes | Can |\n|---|---|---|\n| Full access | `*` | Everything the user can do. Use this for Zapier. |\n| Read only | `read` | Every `GET` endpoint |\n| Custom | `read` plus any of the below | Read, plus the writes you pick |\n\nWrite scopes:\n\n- `bookings:write` — booking status, blocked dates, notes, payment requests\n- `customers:write` — create and update customers\n- `webhooks:write` — create, change and delete webhook endpoints\n- `pricing:write` — set and clear per-day listing prices\n\nA request outside the token's scopes gets `403` with the missing scope in `message`. Scopes narrow a token; they never grant more than the user who created it has.\n\n## Plan requirement\n\nReading works on every paid plan and during a free trial: any `GET`, with a token that has `read`.\n\nChanging data (any request that needs a write scope such as `bookings:write`) needs the **Premium** plan.\n\nBoth cases are refused with `402 Payment Required`. Without an active subscription:\n\n```json\n{ \"success\": false, \"message\": \"No subscription\", \"errors\": [\"You do not have an active subscription\"] }\n```\n\nA write request on a plan below Premium:\n\n```json\n{ \"success\": false, \"message\": \"Your subscription does not support this feature.\", \"errors\": [\"Your subscription does not support this feature.\"] }\n```\n\n## Base URL\n\n`https://api.fleetwire.io/api/v2`\n\n## Rate limits\n\n200 requests per minute per token. Over the limit you receive `429 Too Many Requests` with a `Retry-After` header.\n\n## Errors\n\n| Status | Meaning |\n|---|---|\n| 401 | Missing or invalid token |\n| 402 | No active subscription, or a write request on a plan below Premium |\n| 403 | The token's user lacks permission for this action |\n| 404 | Record not found, or it belongs to another company |\n| 422 | Validation failed — see `errors` for the field messages |\n| 429 | Rate limited |\n\nValidation errors look like:\n\n```json\n{ \"message\": \"The trip end field is required.\", \"errors\": { \"trip_end\": [\"The trip end field is required.\"] } }\n```\n\n## Dates and times\n\n`trip_start` / `trip_end` are local wall-clock times (`YYYY-MM-DD HH:MM:SS`) in the listing's timezone, returned alongside as `timezone`. `created_at` / `updated_at` are UTC ISO 8601. Money values are in **cents**.\n\n## Webhooks\n\nRather than polling, register an endpoint (see the **Webhooks** folder) and Fleetwire POSTs a JSON body to it when something happens. Events:\n\n| Event | When |\n|---|---|\n| `reservation.created` | A booking is made, or a request is approved |\n| `reservation.requested` | A booking request needs your approval |\n| `reservation.canceled` | A booking is canceled |\n| `booking.updated` | Dates, vehicle, customer or total change. `changed` lists the fields. |\n| `booking.status_changed` | Any status change. Includes `previous_status`. |\n| `trip.started` | A booking is marked started |\n| `trip.ended` | A started trip is returned or completed |\n| `payment.processed` | A payment succeeds |\n| `payment.failed` | A charge is declined |\n| `payment.refunded` | A payment is refunded |\n| `customer.created` | A customer is added |\n| `customer.updated` | A customer's name, email, phone, birth date or address changes. `changed` lists the fields. |\n\nBooking events deliver the booking's `b_id`, `l_id`, `r_id`, `status`, `source`, `days`, `total` (cents), `trip_start`, `trip_end`, `timezone` and `listing_name`. Fetch anything else with `GET /bookings?b_id=…`.\n\n**Headers on every delivery**\n\n- `fleetwire-event` — the event name\n- `fleetwire-event-id` — unique per event and the same on every retry; use it to ignore duplicates\n- `fleetwire-occurred-at` — ISO 8601\n- `fleetwire-delivery-attempt` — 1 to 5\n- `fleetwire-signature` — `t=<unix time>,v1=<hex HMAC>`\n\n**Verifying the signature.** Compute HMAC-SHA256 of `<t>.<raw request body>` with the endpoint's signing secret (`whsec_…`, returned once when you create the endpoint) and compare it with `v1` using a constant-time comparison. Reject deliveries whose `t` is more than 5 minutes old.\n\n```js\nconst [t, v1] = header.split(',').map((part) => part.split('=')[1]);\nconst expected = crypto.createHmac('sha256', secret).update(`${t}.${rawBody}`).digest('hex');\nconst valid = crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(v1));\n```\n\n**Retries.** Answer with any `2xx` within 30 seconds. A `5xx`, `408`, `425`, `429` or a timeout is retried up to 5 attempts over about 20 minutes (a numeric `Retry-After` is honoured). Other `4xx` responses are not retried. Every attempt appears in `GET /webhooks/:id/deliveries`.\n\n## Zapier\n\nPrefer no-code? The Fleetwire Zapier app covers new bookings, new customers, trip reminders and more without writing code.\n\n\n## Partner API\n\nFor toll, violation and fee services working with many Fleetwire hosts. Partner endpoints live under `/partners/v1` and take a partner key (`fwp_…`), not a host API token. Fleetwire issues partner keys; email hi@fleetwire.io. Sandbox: `https://staging.fleetwire.io/api/partners/v1`.\n\nOne API for every toll, violation and fee service that bills rental companies' renters through Fleetwire.\n\nEach partner gets one key and can work with every Fleetwire rental company that turned the partner on\n(in Fleetwire: **Connections → Toll and violation partners**). Rental companies don't create tokens or paste keys.\n\n**Fleetwire bills the renter.** A charge you send is added to the rental's order and invoiced to the renter\nby the rental company's own rules. You don't charge renters directly, and you never see renter names or\ncontact details.\n\n### Flow\n1. A rental company turns your integration on.\n2. `GET /companies` lists the companies that have you on.\n3. `GET /companies/{company_id}/vehicles` gives the plates to watch.\n4. `GET /companies/{company_id}/rentals` (optional) says which rental had a plate at a moment.\n5. `POST /companies/{company_id}/charges` sends a toll, violation or fee, with its receipt.\n6. `PATCH /companies/{company_id}/charges/{external_id}` changes it later.\n\n### Toll plans\nEach rental has a `toll_plan` that says how the renter pays for tolls. Check it before you send a toll:\n- `unlimited`: the renter prepaid unlimited tolls. Don't add individual tolls to the rental.\n- `activation_plus_toll`: an activation fee, then each actual toll. Send each toll.\n- `pay_per_use`: each toll plus the rental company's per-toll fee. Send each toll, with your fee in `provider_fee_cents` if you charge one.\n- `null`: the rental company hasn't set a plan. Hold the toll for review. Don't guess.\n\nThe rental company sets a default and can change it on any rental. Treat a value you don't recognize like `null`.\n\n### Conventions\n- **Money:** whole cents as integers, USD unless `currency` says otherwise. `$2.50` is `250`.\n- **Times:** ISO 8601 with a UTC offset or `Z`.\n- **Plates:** send them as printed. We compare case-insensitively, ignoring spaces and dashes.\n- **Idempotency:** charges are keyed on your `external_id`, so sending the same charge twice is safe.\n- **Rate limit:** 600 requests per minute per key. Over the limit you get `429` with `Retry-After`.\n- **Turned off:** when a company turns you off, every endpoint for it answers `404 company_not_connected`\n  at once. Stop sending for that company. Charges you already sent stay on their rentals.\n\n### Planned\nWebhooks from Fleetwire (`company.activated`, `company.deactivated`, `vehicle.added`, `vehicle.removed`,\n`vehicle.plate_changed`, `rental.ended`). Until then, poll `GET /companies` and `GET /vehicles` (daily is plenty).\n"
+    "description": "# Fleetwire API\n\nRead your fleet's listings, availability and bookings, and block dates or change booking status from your own systems.\n\n## Authentication\n\nCreate a token in the dashboard under **Settings → Security → API Tokens**: https://app.fleetwire.io/settings/security/api-tokens\n\nSend it as a bearer token on every request:\n\n```\nAuthorization: Bearer YOUR_API_TOKEN\nAccept: application/json\n```\n\nA token acts as the user who created it, scoped to that user's company. Treat it like a password: keep it server-side, never put it in browser or mobile code, and delete it from the dashboard if it leaks.\n\n## Token scopes\n\nWhen you create a token you choose its access:\n\n| Access | Scopes | Can |\n|---|---|---|\n| Full access | `*` | Everything the user can do. Use this for Zapier. |\n| Read only | `read` | Every `GET` endpoint |\n| Custom | `read` plus any of the below | Read, plus the writes you pick |\n\nWrite scopes:\n\n- `bookings:write` — booking status, extensions, blocked dates, notes, payment requests\n- `customers:write` — create and update customers\n- `webhooks:write` — create, change and delete webhook endpoints\n- `pricing:write` — set and clear per-day listing prices\n\nA request outside the token's scopes gets `403` with the missing scope in `message`. Scopes narrow a token; they never grant more than the user who created it has.\n\n## Plan requirement\n\nReading works on every paid plan and during a free trial: any `GET`, with a token that has `read`.\n\nChanging data (any request that needs a write scope such as `bookings:write`) needs the **Premium** plan.\n\nBoth cases are refused with `402 Payment Required`. Without an active subscription:\n\n```json\n{ \"success\": false, \"message\": \"No subscription\", \"errors\": [\"You do not have an active subscription\"] }\n```\n\nA write request on a plan below Premium:\n\n```json\n{ \"success\": false, \"message\": \"Your subscription does not support this feature.\", \"errors\": [\"Your subscription does not support this feature.\"] }\n```\n\n## Base URL\n\n`https://api.fleetwire.io/api/v2`\n\n## Rate limits\n\n200 requests per minute per token. Over the limit you receive `429 Too Many Requests` with a `Retry-After` header.\n\n## Errors\n\n| Status | Meaning |\n|---|---|\n| 401 | Missing or invalid token |\n| 402 | No active subscription, or a write request on a plan below Premium |\n| 403 | The token's user lacks permission for this action |\n| 404 | Record not found, or it belongs to another company |\n| 422 | Validation failed — see `errors` for the field messages |\n| 429 | Rate limited |\n\nValidation errors look like:\n\n```json\n{ \"message\": \"The trip end field is required.\", \"errors\": { \"trip_end\": [\"The trip end field is required.\"] } }\n```\n\n## Dates and times\n\n`trip_start` / `trip_end` are local wall-clock times (`YYYY-MM-DD HH:MM:SS`) in the listing's timezone, returned alongside as `timezone`. `created_at` / `updated_at` are UTC ISO 8601. Money values are in **cents**.\n\n## Webhooks\n\nRather than polling, register an endpoint (see the **Webhooks** folder) and Fleetwire POSTs a JSON body to it when something happens. Events:\n\n| Event | When |\n|---|---|\n| `reservation.created` | A booking is made, or a request is approved |\n| `reservation.requested` | A booking request needs your approval |\n| `reservation.canceled` | A booking is canceled |\n| `booking.updated` | Dates, vehicle, customer or total change. `changed` lists the fields. |\n| `booking.status_changed` | Any status change. Includes `previous_status`. |\n| `trip.started` | A booking is marked started |\n| `trip.ended` | A started trip is returned or completed |\n| `payment.processed` | A payment succeeds |\n| `payment.failed` | A charge is declined |\n| `payment.refunded` | A payment is refunded |\n| `customer.created` | A customer is added |\n| `customer.updated` | A customer's name, email, phone, birth date or address changes. `changed` lists the fields. |\n\nBooking events deliver the booking's `b_id`, `l_id`, `r_id`, `status`, `source`, `days`, `total` (cents), `trip_start`, `trip_end`, `timezone` and `listing_name`. Fetch anything else with `GET /bookings?b_id=…`.\n\n**Headers on every delivery**\n\n- `fleetwire-event` — the event name\n- `fleetwire-event-id` — unique per event and the same on every retry; use it to ignore duplicates\n- `fleetwire-occurred-at` — ISO 8601\n- `fleetwire-delivery-attempt` — 1 to 5\n- `fleetwire-signature` — `t=<unix time>,v1=<hex HMAC>`\n\n**Verifying the signature.** Compute HMAC-SHA256 of `<t>.<raw request body>` with the endpoint's signing secret (`whsec_…`, returned once when you create the endpoint) and compare it with `v1` using a constant-time comparison. Reject deliveries whose `t` is more than 5 minutes old.\n\n```js\nconst [t, v1] = header.split(',').map((part) => part.split('=')[1]);\nconst expected = crypto.createHmac('sha256', secret).update(`${t}.${rawBody}`).digest('hex');\nconst valid = crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(v1));\n```\n\n**Retries.** Answer with any `2xx` within 30 seconds. A `5xx`, `408`, `425`, `429` or a timeout is retried up to 5 attempts over about 20 minutes (a numeric `Retry-After` is honoured). Other `4xx` responses are not retried. Every attempt appears in `GET /webhooks/:id/deliveries`.\n\n## Zapier\n\nPrefer no-code? The Fleetwire Zapier app covers new bookings, new customers, trip reminders and more without writing code.\n\n\n## Partner API\n\nFor toll, violation and fee services working with many Fleetwire hosts. Partner endpoints live under `/partners/v1` and take a partner key (`fwp_…`), not a host API token. Fleetwire issues partner keys; email hi@fleetwire.io. Sandbox: `https://staging.fleetwire.io/api/partners/v1`.\n\nOne API for every toll, violation and fee service that bills rental companies' renters through Fleetwire.\n\nEach partner gets one key and can work with every Fleetwire rental company that turned the partner on\n(in Fleetwire: **Connections → Toll and violation partners**). Rental companies don't create tokens or paste keys.\n\n**Fleetwire bills the renter.** A charge you send is added to the rental's order and invoiced to the renter\nby the rental company's own rules. You don't charge renters directly, and you never see renter names or\ncontact details.\n\n### Flow\n1. A rental company turns your integration on.\n2. `GET /companies` lists the companies that have you on.\n3. `GET /companies/{company_id}/vehicles` gives the plates to watch.\n4. `GET /companies/{company_id}/rentals` (optional) says which rental had a plate at a moment.\n5. `POST /companies/{company_id}/charges` sends a toll, violation or fee, with its receipt.\n6. `PATCH /companies/{company_id}/charges/{external_id}` changes it later.\n\n### Toll plans\nEach rental has a `toll_plan` that says how the renter pays for tolls. Check it before you send a toll:\n- `unlimited`: the renter prepaid unlimited tolls. Don't add individual tolls to the rental.\n- `activation_plus_toll`: an activation fee, then each actual toll. Send each toll.\n- `pay_per_use`: each toll plus the rental company's per-toll fee. Send each toll, with your fee in `provider_fee_cents` if you charge one.\n- `null`: the rental company hasn't set a plan. Hold the toll for review. Don't guess.\n\nThe rental company sets a default and can change it on any rental. Treat a value you don't recognize like `null`.\n\n### Conventions\n- **Money:** whole cents as integers, USD unless `currency` says otherwise. `$2.50` is `250`.\n- **Times:** ISO 8601 with a UTC offset or `Z`.\n- **Plates:** send them as printed. We compare case-insensitively, ignoring spaces and dashes.\n- **Idempotency:** charges are keyed on your `external_id`, so sending the same charge twice is safe.\n- **Rate limit:** 600 requests per minute per key. Over the limit you get `429` with `Retry-After`.\n- **Turned off:** when a company turns you off, every endpoint for it answers `404 company_not_connected`\n  at once. Stop sending for that company. Charges you already sent stay on their rentals.\n\n### Planned\nWebhooks from Fleetwire (`company.activated`, `company.deactivated`, `vehicle.added`, `vehicle.removed`,\n`vehicle.plate_changed`, `rental.ended`). Until then, poll `GET /companies` and `GET /vehicles` (daily is plenty).\n"
   },
   "servers": [
     {
@@ -3490,6 +3490,217 @@
         }
       }
     },
+    "/v2/bookings/{b_id}/extend": {
+      "post": {
+        "tags": [
+          "Bookings"
+        ],
+        "operationId": "postBookingsBIdExtend",
+        "summary": "Extend a booking",
+        "description": "**Scope:** `bookings:write`\n\nMoves a booking's end later and reprices the vehicle line at its booked rate, the same as Extend in the dashboard. Send **either** `trip_end` **or** `extend_by` (with `unit`: `day`, `week` or `month`, counted from the current end).\n\nA `trip_end` with a UTC offset or `Z` is converted to the booking's timezone; one without is read as the booking's local time.\n\nOptional: `comments`, `notify_renter` (`{\"email\": true, \"sms\": false}`) to tell the customer, `send_agreement` with `template_uuid` to send a new agreement, and `allow_addon_shortage` to extend even when a stock-tracked add-on would run short.\n\nErrors: `422` with `code` `not_later`, `not_extendable` or `turo`; `409` with `code` `unavailable` when another reservation blocks the vehicle.",
+        "parameters": [
+          {
+            "name": "b_id",
+            "in": "path",
+            "required": true,
+            "description": "Booking ID",
+            "schema": {
+              "type": "string"
+            },
+            "example": "b_EXAMPLE1"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Send either trip_end or extend_by.",
+                "properties": {
+                  "trip_end": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "New end. With an offset or Z it is converted to the booking timezone; without, it is booking local time."
+                  },
+                  "extend_by": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 366,
+                    "description": "Days, weeks or months to add to the current end."
+                  },
+                  "unit": {
+                    "type": "string",
+                    "enum": [
+                      "day",
+                      "week",
+                      "month"
+                    ],
+                    "default": "day"
+                  },
+                  "comments": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 2000
+                  },
+                  "notify_renter": {
+                    "type": "object",
+                    "properties": {
+                      "email": {
+                        "type": "boolean"
+                      },
+                      "sms": {
+                        "type": "boolean"
+                      }
+                    }
+                  },
+                  "send_agreement": {
+                    "type": "boolean"
+                  },
+                  "template_uuid": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "allow_addon_shortage": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "example": {
+                "extend_by": 1,
+                "unit": "week",
+                "notify_renter": {
+                  "email": true
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "booking": {
+                      "type": "object",
+                      "properties": {
+                        "b_id": {
+                          "type": "string"
+                        },
+                        "l_id": {
+                          "type": "string"
+                        },
+                        "r_id": {
+                          "type": "string"
+                        },
+                        "complete": {
+                          "type": "integer"
+                        },
+                        "status": {
+                          "type": "string"
+                        },
+                        "source": {
+                          "type": "string"
+                        },
+                        "price_per_day": {
+                          "type": "integer"
+                        },
+                        "days": {
+                          "type": "integer"
+                        },
+                        "extras_price": {
+                          "type": "integer"
+                        },
+                        "delivery_price": {
+                          "type": "integer"
+                        },
+                        "discount": {
+                          "type": "integer"
+                        },
+                        "taxes": {
+                          "type": "integer"
+                        },
+                        "total": {
+                          "type": "integer"
+                        },
+                        "trip_start": {
+                          "type": "string"
+                        },
+                        "trip_end": {
+                          "type": "string"
+                        },
+                        "timezone": {
+                          "type": "string"
+                        },
+                        "miles_included": {
+                          "type": "integer"
+                        },
+                        "created_at": {
+                          "type": "string"
+                        },
+                        "updated_at": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                },
+                "examples": {
+                  "Extended": {
+                    "summary": "Extended",
+                    "value": {
+                      "booking": {
+                        "b_id": "b_EXAMPLE1",
+                        "l_id": "l_EXAMPLE1",
+                        "r_id": "r_EXAMPLE1",
+                        "complete": 1,
+                        "status": "started",
+                        "source": "direct",
+                        "price_per_day": 6900,
+                        "days": 10,
+                        "extras_price": 1500,
+                        "delivery_price": 0,
+                        "discount": 0,
+                        "taxes": 2220,
+                        "total": 24420,
+                        "trip_start": "2026-11-06 10:00:00",
+                        "trip_end": "2026-11-16 10:00:00",
+                        "timezone": "America/Chicago",
+                        "miles_included": 600,
+                        "created_at": "2026-10-20T15:04:11.000000Z",
+                        "updated_at": "2026-10-20T15:06:42.000000Z"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
     "/v2/bookings/{b_id}/charges": {
       "post": {
         "tags": [
@@ -6125,7 +6336,11 @@
           "has_document",
           "authority_status",
           "created_at",
-          "voided_at"
+          "billed_at",
+          "payment_failed_at",
+          "dispute_lost_at",
+          "voided_at",
+          "voided_by"
         ],
         "properties": {
           "charge_id": {
@@ -6206,12 +6421,48 @@
             "type": "string",
             "format": "date-time"
           },
+          "billed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the charge went on the renter's invoice. `null` until then, and again once a void or a new amount takes it off."
+          },
+          "payment_failed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The last time the renter's card was declined on this rental since the charge was billed, paying the invoice it's on or the rental as a whole. Card payments through Stripe only. A charge still `billed` with this set is one the renter was asked to pay and couldn't."
+          },
+          "dispute_lost_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the renter won a card dispute over a payment made since the charge was billed, for the invoice it's on or the rental as a whole. The money went back to the renter, so `status` can read `paid` while the charge isn't."
+          },
           "voided_at": {
             "type": [
               "string",
               "null"
             ],
             "format": "date-time"
+          },
+          "voided_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "partner",
+              "rental_company",
+              null
+            ],
+            "description": "For a voided charge: `partner` (you) or `rental_company`. `null` otherwise, and for charges voided before this field existed."
           }
         }
       },
@@ -6285,7 +6536,11 @@
             "has_document": true,
             "authority_status": null,
             "created_at": "2026-10-14T15:20:00Z",
-            "voided_at": null
+            "billed_at": "2026-10-14T15:20:00Z",
+            "payment_failed_at": null,
+            "dispute_lost_at": null,
+            "voided_at": null,
+            "voided_by": null
           }
         }
       }
